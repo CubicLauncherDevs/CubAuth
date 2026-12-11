@@ -1,7 +1,7 @@
 import { ApiError, badRequest } from './errors';
 import type { Env, Profile, Session } from './types';
 
-const profileColumns = 'p.id, a.id AS user_id, p.name, p.skin_hash, p.skin_model';
+const profileColumns = 'p.id, a.id AS user_id, p.name, p.skin_hash, p.skin_model, p.cape_hash';
 type SessionRow = Profile & { discord_id: string; client_token: string; kind: Session['kind'] };
 const toSession = (row: SessionRow | null): Session | null =>
   row
@@ -16,6 +16,7 @@ const toSession = (row: SessionRow | null): Session | null =>
           name: row.name,
           skin_hash: row.skin_hash,
           skin_model: row.skin_model,
+          cape_hash: row.cape_hash,
         },
       }
     : null;
@@ -248,6 +249,80 @@ export class Database {
           v('p_hash'),
         ).run();
         result = changed.meta.changes > 0;
+        break;
+      }
+      case 'cubauth_capes':
+        result = (
+          await this.statement(
+            `SELECT c.id, c.hash, c.created_at FROM capes c
+          WHERE c.profile_id = ? AND EXISTS (
+            SELECT 1 FROM sessions s JOIN accounts a ON a.discord_id = s.discord_id
+            WHERE s.token_hash = ? AND s.profile_id = c.profile_id AND s.expires_at > unixepoch() AND a.disabled = 0)
+          ORDER BY c.created_at DESC, c.id DESC`,
+            v('p_profile'),
+            v('p_hash'),
+          ).all()
+        ).results;
+        break;
+      case 'cubauth_add_cape': {
+        const results = await this.db.batch([
+          this.statement(
+            `INSERT INTO capes(id, profile_id, hash)
+          SELECT ?, p.id, ? FROM profiles p JOIN accounts a ON a.discord_id = p.discord_id
+          WHERE p.id = ? AND a.disabled = 0 AND EXISTS (
+            SELECT 1 FROM sessions s WHERE s.token_hash = ? AND s.profile_id = p.id AND s.expires_at > unixepoch())
+          AND (SELECT count(*) FROM capes c WHERE c.profile_id = p.id) < ?`,
+            v('p_id'),
+            v('p_cape'),
+            v('p_profile'),
+            v('p_hash'),
+            v('p_limit'),
+          ),
+          this.statement(
+            `UPDATE profiles SET cape_hash = ? WHERE id = ? AND EXISTS (
+            SELECT 1 FROM accounts a WHERE a.discord_id = profiles.discord_id AND a.disabled = 0)
+            AND EXISTS (SELECT 1 FROM capes c WHERE c.profile_id = profiles.id AND c.hash = ?)
+            AND EXISTS (SELECT 1 FROM sessions s WHERE s.token_hash = ? AND s.profile_id = profiles.id
+            AND s.expires_at > unixepoch())`,
+            v('p_cape'),
+            v('p_profile'),
+            v('p_cape'),
+            v('p_hash'),
+          ),
+        ]);
+        result = results[0]!.meta.changes > 0;
+        break;
+      }
+      case 'cubauth_set_cape': {
+        const changed = await this.statement(
+          `UPDATE profiles SET cape_hash = ? WHERE id = ? AND EXISTS (
+          SELECT 1 FROM sessions s JOIN accounts a ON a.discord_id = s.discord_id WHERE s.token_hash = ?
+          AND s.profile_id = profiles.id AND s.expires_at > unixepoch() AND a.disabled = 0)`,
+          v('p_cape'),
+          v('p_profile'),
+          v('p_hash'),
+        ).run();
+        result = changed.meta.changes > 0;
+        break;
+      }
+      case 'cubauth_delete_cape': {
+        const removed = await this.statement(
+          `DELETE FROM capes WHERE id = ? AND profile_id = ? AND EXISTS (
+          SELECT 1 FROM sessions s JOIN accounts a ON a.discord_id = s.discord_id WHERE s.token_hash = ?
+          AND s.profile_id = capes.profile_id AND s.expires_at > unixepoch() AND a.disabled = 0)
+          RETURNING hash`,
+          v('p_id'),
+          v('p_profile'),
+          v('p_hash'),
+        ).first<{ hash: string }>();
+        if (removed) {
+          await this.statement(
+            'UPDATE profiles SET cape_hash = NULL WHERE id = ? AND cape_hash = ?',
+            v('p_profile'),
+            removed.hash,
+          ).run();
+        }
+        result = !!removed;
         break;
       }
       case 'cubauth_cleanup':

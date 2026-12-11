@@ -23,6 +23,7 @@ export interface Profile {
   name: string;
   skin_hash: string | null;
   skin_model: 'default' | 'slim';
+  cape_hash: string | null;
 }
 
 export interface Session {

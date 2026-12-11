@@ -6,7 +6,7 @@ import { encode, decode } from 'fast-png';
 import { app } from '../src/index';
 import { base64, bytes, sha256 } from '../src/crypto';
 import { fullProfile } from '../src/profiles';
-import { sanitizeSkin } from '../src/skins';
+import { sanitizeCape, sanitizeSkin } from '../src/skins';
 import type { Env, Profile } from '../src/types';
 
 let env: Env;
@@ -17,6 +17,7 @@ const profile: Profile = {
   name: 'PlayerOne',
   skin_model: 'slim',
   skin_hash: 'f'.repeat(64),
+  cape_hash: 'e'.repeat(64),
 };
 const skin = (height = 64) =>
   encode({
@@ -76,6 +77,10 @@ describe('real Workers crypto and PNG processing', () => {
       url: `https://auth.example.com/textures/${'f'.repeat(64)}`,
       metadata: { model: 'slim' },
     });
+    expect(JSON.parse(atob(result.properties[0]!.value)).textures.CAPE).toEqual({
+      url: `https://auth.example.com/textures/${'e'.repeat(64)}`,
+    });
+    expect(result.properties[1]!.value).toBe('skin,cape');
     const metadata = await app.request('https://auth.example.com/', {}, env);
     expect(await metadata.json()).toMatchObject({
       skinDomains: ['auth.example.com'],
@@ -112,6 +117,15 @@ describe('real Workers crypto and PNG processing', () => {
   it('supports legacy skins only with the classic model', async () => {
     expect(decode(await sanitizeSkin(skin(32), 'default')).height).toBe(32);
     await expect(sanitizeSkin(skin(32), 'slim')).rejects.toThrow('Invalid skin');
+  });
+
+  it('accepts only 64×32 capes and strips their metadata', async () => {
+    const clean = await sanitizeCape(skin(32));
+    const decoded = decode(clean, { checkCrc: true });
+    expect(decoded.width).toBe(64);
+    expect(decoded.height).toBe(32);
+    expect(decoded.text).toEqual({});
+    await expect(sanitizeCape(skin(64))).rejects.toThrow('Invalid cape');
   });
 
   it('rejects oversized dimensions, truncation, bad CRC and interlaced PNG', async () => {
@@ -151,6 +165,7 @@ describe('Discord, D1, R2 and Yggdrasil HTTP flow', () => {
     await env.DB.batch(
       [
         'name_history',
+        'capes',
         'joins',
         'sessions',
         'launcher_tokens',
@@ -388,6 +403,58 @@ describe('Discord, D1, R2 and Yggdrasil HTTP flow', () => {
       env,
     );
     expect(denied.status).toBe(403);
+  });
+  it('uploads, lists, selects and removes custom capes from the profile textures', async () => {
+    const web = await register();
+    const base = `https://auth.example.com/api/user/profile/${web.selectedProfile.id}`;
+    const auth = { Authorization: 'Bearer ' + web.accessToken };
+    const form = new FormData();
+    form.set('file', new Blob([skin(32)]), 'cape.png');
+    const upload = await app.request(base + '/capes', { method: 'POST', headers: auth, body: form }, env);
+    expect(upload.status).toBe(201);
+    const uploaded = (await upload.json()) as { cape: { id: string; url: string } };
+    expect(uploaded.cape.url).toMatch(/^https:\/\/auth\.example\.com\/textures\/[a-f0-9]{64}$/);
+    expect((await app.request(uploaded.cape.url, {}, env)).status).toBe(200);
+
+    const list = await app.request(base + '/capes', { headers: auth }, env);
+    expect(list.status).toBe(200);
+    const listing = (await list.json()) as {
+      capes: { id: string; url: string; createdAt: string }[];
+      selected: string | null;
+    };
+    expect(listing.selected).toBe(uploaded.cape.id);
+    expect(listing.capes).toHaveLength(1);
+    expect(listing.capes[0]).toMatchObject(uploaded.cape);
+
+    const textures = async () => {
+      const response = await app.request(
+        `https://auth.example.com/sessionserver/session/minecraft/profile/${web.selectedProfile.id}`,
+        {},
+        env,
+      );
+      const body = (await response.json()) as { properties: { value: string }[] };
+      return JSON.parse(atob(body.properties[0]!.value)).textures;
+    };
+    expect((await textures()).CAPE).toEqual({ url: uploaded.cape.url });
+
+    const select = (capeId: string | null) =>
+      app.request(
+        base + '/cape',
+        {
+          method: 'PUT',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ capeId }),
+        },
+        env,
+      );
+    expect((await select(null)).status).toBe(204);
+    expect((await textures()).CAPE).toBeUndefined();
+    expect((await select(uploaded.cape.id)).status).toBe(204);
+    expect((await textures()).CAPE).toEqual({ url: uploaded.cape.url });
+
+    const remove = await app.request(base + `/capes/${uploaded.cape.id}`, { method: 'DELETE', headers: auth }, env);
+    expect(remove.status).toBe(204);
+    expect((await textures()).CAPE).toBeUndefined();
   });
   it('renames without a password and preserves UUID and name history', async () => {
     const web = await register();

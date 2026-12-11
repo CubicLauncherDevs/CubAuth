@@ -9,7 +9,7 @@ import { oauthRoutes } from './oauth';
 import { compactUuid, newToken, pem, sha256 } from './crypto';
 import { ApiError, badRequest, invalidToken } from './errors';
 import { fullProfile, sessionResponse } from './profiles';
-import { MAX_SKIN_BYTES, sanitizeSkin } from './skins';
+import { MAX_CAPE_BYTES, MAX_SKIN_BYTES, sanitizeCape, sanitizeSkin } from './skins';
 import { Database } from './database';
 import type { Env, Profile, Session } from './types';
 import { ip, jsonBody, jsonValue, optionalClient, readBody, requestUser, text, uuid } from './validation';
@@ -193,7 +193,9 @@ app.post('/api/profiles/minecraft', async c => {
   return c.json(await database(c).rpc<{ id: string; name: string }[]>('cubauth_profiles', { p_names: data }));
 });
 
-async function skinOwner(c: Context<App>): Promise<{ db: Database; hash: string; profileId: string }> {
+const MAX_CAPES = 10;
+
+async function textureOwner(c: Context<App>, budget = 'skin-user', limit = 20) {
   const token = sessionToken(c);
   if (!token) throw new ApiError(401, 'Unauthorized', 'Missing or invalid bearer token.');
   const hash = await sha256(token);
@@ -202,12 +204,16 @@ async function skinOwner(c: Context<App>): Promise<{ db: Database; hash: string;
   if (!session) throw new ApiError(401, 'Unauthorized', 'Invalid token.');
   const profileId = uuid(c.req.param('uuid'));
   if (session.profile.id !== profileId) throw new ApiError(403, 'ForbiddenOperationException', 'This profile does not belong to the session.');
-  await rateLimit(db, 'skin-user', session.user_id, 20, 600);
-  return { db, hash, profileId };
+  await rateLimit(db, budget, session.user_id, limit, 600);
+  return { db, hash, profileId, session };
+}
+
+function textureUrl(c: Context<App>, hash: string) {
+  return `${baseUrl(c.env)}/textures/${hash}`;
 }
 
 app.put('/api/user/profile/:uuid/skin', async c => {
-  const { db, hash, profileId } = await skinOwner(c);
+  const { db, hash, profileId } = await textureOwner(c);
   const contentType = c.req.header('Content-Type') ?? '';
   if (!contentType.toLowerCase().startsWith('multipart/form-data;')) throw new ApiError(415, 'UnsupportedMediaType', 'Use multipart/form-data.');
   const body = await readBody(c.req.raw, MAX_SKIN_BYTES + 8192);
@@ -228,8 +234,100 @@ app.put('/api/user/profile/:uuid/skin', async c => {
 });
 
 app.delete('/api/user/profile/:uuid/skin', async c => {
-  const { db, hash, profileId } = await skinOwner(c);
+  const { db, hash, profileId } = await textureOwner(c);
   if (!await db.rpc<boolean>('cubauth_set_skin', { p_hash: hash, p_profile: profileId, p_skin: null, p_model: 'default' })) throw new ApiError(401, 'Unauthorized', 'Invalid token.');
+  return c.body(null, 204);
+});
+
+app.get('/api/user/profile/:uuid/capes', async c => {
+  const { db, hash, profileId, session } = await textureOwner(c, 'cape-user', 60);
+  const rows = await db.rpc<{ id: string; hash: string; created_at: number }[]>('cubauth_capes', {
+    p_hash: hash,
+    p_profile: profileId,
+  });
+  const capes = rows.map(row => ({
+    id: row.id,
+    url: textureUrl(c, row.hash),
+    createdAt: new Date(row.created_at * 1000).toISOString(),
+  }));
+  return c.json({
+    capes,
+    selected: rows.find(row => row.hash === session.profile.cape_hash)?.id ?? null,
+  });
+});
+
+app.post('/api/user/profile/:uuid/capes', async c => {
+  const { db, hash, profileId } = await textureOwner(c, 'cape-user', 60);
+  const contentType = c.req.header('Content-Type') ?? '';
+  if (!contentType.toLowerCase().startsWith('multipart/form-data;')) throw new ApiError(415, 'UnsupportedMediaType', 'Use multipart/form-data.');
+  const body = await readBody(c.req.raw, MAX_CAPE_BYTES + 8192);
+  let form: FormData;
+  try { form = await new Response(body, { headers: { 'Content-Type': contentType } }).formData(); }
+  catch { throw badRequest('Invalid multipart body.'); }
+  const file = form.get('file');
+  if (!file || typeof file === 'string' || file.size > MAX_CAPE_BYTES) throw badRequest('Supply a PNG file up to 128 KiB.');
+  const png = await sanitizeCape(new Uint8Array(await file.arrayBuffer()));
+  const capeHash = await sha256(png);
+  const existing = await db.statement(
+    'SELECT id, created_at FROM capes WHERE profile_id = ? AND hash = ?',
+    profileId,
+    capeHash,
+  ).first<{ id: string; created_at: number }>();
+  if (existing) {
+    const selected = await db.rpc<boolean>('cubauth_set_cape', { p_hash: hash, p_profile: profileId, p_cape: capeHash });
+    if (!selected) throw new ApiError(401, 'Unauthorized', 'Session expired while uploading.');
+    return c.json({ cape: { id: existing.id, url: textureUrl(c, capeHash), createdAt: new Date(existing.created_at * 1000).toISOString() } });
+  }
+  const total = await db.statement(
+    'SELECT count(*) AS total FROM capes WHERE profile_id = ?',
+    profileId,
+  ).first<{ total: number }>();
+  if ((total?.total ?? 0) >= MAX_CAPES) throw new ApiError(400, 'CapeLimitReached', `You can keep up to ${MAX_CAPES} capes.`);
+  await c.env.SKINS.put(capeHash, png, { httpMetadata: { contentType: 'image/png', cacheControl: 'public, max-age=31536000, immutable' } });
+  const id = crypto.randomUUID();
+  const added = await db.rpc<boolean>('cubauth_add_cape', {
+    p_hash: hash,
+    p_profile: profileId,
+    p_id: id,
+    p_cape: capeHash,
+    p_limit: MAX_CAPES,
+  });
+  if (!added) throw new ApiError(401, 'Unauthorized', 'Session expired while uploading.');
+  const created = await db.statement(
+    'SELECT created_at FROM capes WHERE id = ? AND profile_id = ?',
+    id,
+    profileId,
+  ).first<{ created_at: number }>();
+  return c.json({ cape: { id, url: textureUrl(c, capeHash), createdAt: new Date((created?.created_at ?? Math.floor(Date.now() / 1000)) * 1000).toISOString() } }, 201);
+});
+
+app.put('/api/user/profile/:uuid/cape', async c => {
+  const { db, hash, profileId } = await textureOwner(c, 'cape-user', 60);
+  const data = await jsonBody(c.req.raw);
+  if (data.capeId !== null && typeof data.capeId !== 'string') throw badRequest('Invalid cape.');
+  let capeHash: string | null = null;
+  if (typeof data.capeId === 'string') {
+    const cape = await db.statement(
+      'SELECT hash FROM capes WHERE id = ? AND profile_id = ?',
+      data.capeId,
+      profileId,
+    ).first<{ hash: string }>();
+    if (!cape) throw badRequest('Cape not found.');
+    capeHash = cape.hash;
+  }
+  const selected = await db.rpc<boolean>('cubauth_set_cape', { p_hash: hash, p_profile: profileId, p_cape: capeHash });
+  if (!selected) throw new ApiError(401, 'Unauthorized', 'Session expired while selecting.');
+  return c.body(null, 204);
+});
+
+app.delete('/api/user/profile/:uuid/capes/:capeId', async c => {
+  const { db, hash, profileId } = await textureOwner(c, 'cape-user', 60);
+  const removed = await db.rpc<boolean>('cubauth_delete_cape', {
+    p_hash: hash,
+    p_profile: profileId,
+    p_id: c.req.param('capeId'),
+  });
+  if (!removed) throw new ApiError(404, 'NotFound', 'Cape not found.');
   return c.body(null, 204);
 });
 

@@ -14,18 +14,22 @@ export function sessionResponse(session: Session, accessToken: string, requestUs
 }
 
 export async function fullProfile(profile: Profile, env: Env, signed: boolean) {
-  const textures = profile.skin_hash ? {
-    SKIN: {
-      url: `${env.PUBLIC_URL.replace(/\/$/, '')}/textures/${profile.skin_hash}`,
-      ...(profile.skin_model === 'slim' ? { metadata: { model: 'slim' } } : {}),
-    },
-  } : {};
+  const publicUrl = env.PUBLIC_URL.replace(/\/$/, '');
+  const textures = {
+    ...(profile.skin_hash ? {
+      SKIN: {
+        url: `${publicUrl}/textures/${profile.skin_hash}`,
+        ...(profile.skin_model === 'slim' ? { metadata: { model: 'slim' } } : {}),
+      },
+    } : {}),
+    ...(profile.cape_hash ? { CAPE: { url: `${publicUrl}/textures/${profile.cape_hash}` } } : {}),
+  };
   const value = base64(bytes(JSON.stringify({
     timestamp: Date.now(), profileId: compactUuid(profile.id), profileName: profile.name,
     ...(signed ? { signatureRequired: true } : {}), textures,
   })));
   const properties: { name: string; value: string; signature?: string }[] = [
-    { name: 'textures', value }, { name: 'uploadableTextures', value: 'skin' },
+    { name: 'textures', value }, { name: 'uploadableTextures', value: 'skin,cape' },
   ];
   if (signed) {
     for (const property of properties) property.signature = await signProperty(property.value, env);

@@ -4,8 +4,8 @@ Servidor de cuentas y autenticación de Minecraft compatible con Yggdrasil / aut
 
 - **Discord OAuth2** identifica al usuario.
 - **D1** almacena cuentas, perfiles, sesiones, historial de nombres y credenciales temporales.
-- **R2** guarda las skins normalizadas. El Worker las publica en `/textures/:hash`; el bucket puede permanecer privado.
-- **Web**: iniciar sesión con Discord, elegir nombre, gestionar skin y generar el token del launcher.
+- **R2** guarda las skins y capas normalizadas. El Worker las publica en `/textures/:hash`; el bucket puede permanecer privado.
+- **Web**: iniciar sesión con Discord, elegir nombre, gestionar skin y capas, y generar el token del launcher.
 - **Launcher**: nombre de Minecraft + token de un uso que vence en una hora. Al entrar se emite una sesión Yggdrasil independiente.
 
 ## Despliegue
@@ -47,8 +47,9 @@ bunx wrangler deploy --dry-run
 - `GET /account/session`: reconstruye la sesión web desde la cookie (o el bearer) para una pestaña nueva.
 - `POST /account/signout-all`: revoca sesiones web, sesiones del launcher y tokens pendientes.
 - `DELETE /account`: elimina la cuenta, el perfil, las sesiones y el historial. Exige `{ "confirmation": "<nombre de Minecraft exacto>" }`; es irreversible y borra la cookie de sesión.
+- `GET/POST /api/user/profile/:uuid/capes`, `PUT /api/user/profile/:uuid/cape` y `DELETE /api/user/profile/:uuid/capes/:id`: administran hasta diez capas 64 × 32 por perfil y la capa visible. Requieren una sesión web que sea dueña del perfil.
 - La web guarda la sesión en la cookie `cubauth_session` (`HttpOnly`, `Secure`, `SameSite=Lax`, ocho horas). Se emite al intercambiar el ticket de Discord, se rota al renovar o cambiar el nombre y se borra al salir. Los endpoints web aceptan también `Authorization: Bearer`; el frontend debe usar `credentials: 'include'` y la API responde con `Access-Control-Allow-Credentials: true`.
-- Las rutas de perfiles, join/hasJoined, refresh, validate, invalidate y skins conservan el protocolo del launcher.
+- Las rutas de perfiles, join/hasJoined, refresh, validate, invalidate, skins y capas conservan el protocolo del launcher. El perfil incluye `SKIN` y `CAPE` en `textures`, y anuncia `uploadableTextures: skin,cape`.
 - Las sesiones web duran ocho horas; las del launcher usan `TOKEN_TTL_SECONDS` (por defecto quince días). El vencimiento del token de ingreso no corta la sesión del juego.
 - Los secretos de Discord solo existen en el Worker. D1 almacena hashes de las credenciales, nunca los tokens en claro.
 

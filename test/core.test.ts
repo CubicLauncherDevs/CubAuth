@@ -209,6 +209,59 @@ test('skin writes require a live session owning the exact profile', async () => 
     false,
   );
 });
+test('cape library writes require a live session owning the exact profile', async () => {
+  const profile = (await database.profileForDiscord('333'))!;
+  const capeId = crypto.randomUUID();
+  const add = (p_profile: string) =>
+    database.rpc<boolean>('cubauth_add_cape', {
+      p_hash: webHash,
+      p_profile,
+      p_id: capeId,
+      p_cape: 'a'.repeat(64),
+      p_limit: 10,
+    });
+  assert.equal(await add(profile.id), true);
+  const capes = await database.rpc<{ id: string; hash: string }[]>('cubauth_capes', {
+    p_hash: webHash,
+    p_profile: profile.id,
+  });
+  assert.deepEqual(capes.map((cape) => ({ id: cape.id, hash: cape.hash })), [
+    { id: capeId, hash: 'a'.repeat(64) },
+  ]);
+  assert.equal(
+    await database.rpc('cubauth_set_cape', {
+      p_hash: webHash,
+      p_profile: profile.id,
+      p_cape: 'a'.repeat(64),
+    }),
+    true,
+  );
+  assert.equal((await database.profileForDiscord('333'))!.cape_hash, 'a'.repeat(64));
+  assert.equal(await add('other'), false);
+  assert.equal(
+    await database.rpc('cubauth_delete_cape', {
+      p_hash: webHash,
+      p_profile: profile.id,
+      p_id: capeId,
+    }),
+    true,
+  );
+  assert.equal((await database.profileForDiscord('333'))!.cape_hash, null);
+  assert.deepEqual(
+    await database.rpc('cubauth_capes', { p_hash: webHash, p_profile: profile.id }),
+    [],
+  );
+  harness.sqlite.exec('UPDATE sessions SET expires_at = unixepoch()');
+  assert.equal(await add(profile.id), false);
+  assert.equal(
+    await database.rpc('cubauth_set_cape', {
+      p_hash: webHash,
+      p_profile: profile.id,
+      p_cape: null,
+    }),
+    false,
+  );
+});
 test('name changes preserve UUID, record history, and resolve case-insensitive profile batches', async () => {
   const profile = (await database.profileForDiscord('333'))!;
   await database.statement('UPDATE profiles SET name = ? WHERE id = ?', 'NewName', profile.id).run();

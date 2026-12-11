@@ -117,9 +117,9 @@ Publicá la versión nueva del repositorio. `vercel.json` ya contiene el build, 
 
 1. Entrá a `https://accounts.cubiclauncher.org/login` y elegí **Continuar con Discord**.
 2. Autorizá Discord y elegí tu nombre de Minecraft.
-3. Al completar el login, la página genera y muestra un token en **Entrar al launcher**. Copiá el nombre y usá el token como contraseña en el proveedor `https://auth.cubiclauncher.org` del launcher. Podés generar otro desde ese panel cuando lo necesites.
+3. Al completar el login, abrí **Entrar al launcher** y elegí **Generar token para el launcher**. Copiá el nombre y usá el token como contraseña en el proveedor `https://auth.cubiclauncher.org` del launcher. Podés generar otro desde ese panel cuando lo necesites.
 4. Verificá que el mismo token no permita un segundo ingreso y que generar otro invalide el anterior. El vencimiento de una hora corresponde al token de ingreso, no a la sesión ya iniciada.
-5. Subí una skin y comprobá que la textura se sirva desde `auth.cubiclauncher.org/textures/…`.
+5. Subí una skin y una capa, comprobá que ambas texturas se sirvan desde `auth.cubiclauncher.org/textures/…` y que el visor 3D muestre la capa seleccionada.
 6. Probá **Cerrar todas las sesiones**: deben quedar revocados los accesos de la web y del launcher.
 
 El test de protocolo opcional usa un token recién generado y lo consume:
@@ -134,7 +134,7 @@ No publiques ese valor ni guardes el comando en archivos compartidos. El test co
 
 ### Migración de cuentas anteriores
 
-Antes de publicar el Worker con `/migration/verify`, aplicá `npx wrangler d1 migrations apply cubauth --remote` para instalar `0002_legacy_link.sql`. Publicá después el Worker y el frontend. Conservá los secrets `SUPABASE_URL`, `SUPABASE_ANON_KEY` y `SUPABASE_SERVICE_ROLE_KEY` durante el período de migración; el login normal sigue usando Discord.
+Antes de publicar el Worker con `/migration/verify`, aplicá `npx wrangler d1 migrations apply cubauth --remote` para instalar `0002_legacy_link.sql` y `0003_capes.sql`. Publicá después el Worker y el frontend. Conservá los secrets `SUPABASE_URL`, `SUPABASE_ANON_KEY` y `SUPABASE_SERVICE_ROLE_KEY` durante el período de migración; el login normal sigue usando Discord.
 
 Desde el login, “Vincular mi cuenta anterior” verifica la contraseña vieja y abre Discord. El ticket dura 10 minutos y se consume una sola vez al vincular. La cuenta previa del Discord se reemplaza en una transacción; sus sesiones se revocan. Los conflictos con otro Discord devuelven 409 sin borrar la cuenta actual. Se conserva el UUID de Minecraft, el nombre, la skin y los últimos 20 cambios de nombre disponibles en `cubauth_account` (el RPC viejo limita su respuesta a 20).
 
