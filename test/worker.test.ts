@@ -97,6 +97,17 @@ describe('real Workers crypto and PNG processing', () => {
     expect(await sha256(clean)).toBe(await sha256(await sanitizeSkin(clean, 'slim')));
   });
 
+  it('rejects SVG and HTML payloads disguised as skins or capes', async () => {
+    const encoder = new TextEncoder();
+    const svg = encoder.encode('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+    const html = encoder.encode('<html><body><script>alert(1)</script></body></html>');
+    for (const payload of [svg, html]) {
+      await expect(sanitizeSkin(payload, 'default')).rejects.toThrow('Invalid skin');
+      await expect(sanitizeSkin(payload, 'slim')).rejects.toThrow('Invalid skin');
+      await expect(sanitizeCape(payload)).rejects.toThrow('Invalid cape');
+    }
+  });
+
   it('preserves indexed transparency when normalizing to RGBA', async () => {
     const input = encode({
       width: 64,
@@ -396,6 +407,8 @@ describe('Discord, D1, R2 and Yggdrasil HTTP flow', () => {
     const texture = await app.request('https://auth.example.com/textures/' + current!.skin_hash, {}, env);
     expect(texture.status).toBe(200);
     expect(texture.headers.get('Content-Type')).toBe('image/png');
+    expect(texture.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(texture.headers.get('Content-Security-Policy')).toBe("default-src 'none'; sandbox");
     expect(decode(new Uint8Array(await texture.arrayBuffer())).text).toEqual({});
     const denied = await app.request(
       'https://auth.example.com/api/user/profile/' + 'f'.repeat(32) + '/skin',
@@ -548,11 +561,68 @@ describe('Discord, D1, R2 and Yggdrasil HTTP flow', () => {
         "SELECT id, legacy_user_id, discord_email FROM accounts WHERE discord_id = '333'",
       ).first(),
     ).toEqual({ id: profileId, legacy_user_id: 'legacy-user', discord_email: 'player@example.com' });
-    const texture = await app.request('https://auth.example.com/textures/' + legacySkinHash, {}, env);
+    const migrated = await env.DB.prepare('SELECT skin_hash FROM profiles WHERE id = ?')
+      .bind(profileId)
+      .first<{ skin_hash: string | null }>();
+    const migratedSkinHash = migrated!.skin_hash!;
+    expect(migratedSkinHash).not.toBe(legacySkinHash);
+    const texture = await app.request('https://auth.example.com/textures/' + migratedSkinHash, {}, env);
     expect(texture.status).toBe(200);
+    expect(decode(new Uint8Array(await texture.arrayBuffer()), { checkCrc: true }).text).toEqual({});
     expect(
       (await env.DB.prepare('SELECT count(*) AS n FROM legacy_tickets').first<{ n: number }>())!.n,
     ).toBe(0);
+  });
+  it('omits an invalid legacy skin without breaking the migration', async () => {
+    env.SUPABASE_URL = 'https://project.supabase.co';
+    env.SUPABASE_ANON_KEY = 'anon-key';
+    env.SUPABASE_SERVICE_ROLE_KEY = 'service-key';
+    const invalidSkin = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+    const invalidHash = await sha256(invalidSkin);
+    const profileId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith('/oauth2/token')) return Response.json({ access_token: 'discord-access' });
+      if (path.endsWith('/users/@me')) return Response.json({ id: '333', email: 'player@example.com' });
+      if (path === '/rest/v1/rpc/cubauth_login_identity')
+        return Response.json({ email: 'old@example.com', user_id: 'legacy-user' });
+      if (path === '/auth/v1/token') return Response.json({ user: { id: 'legacy-user' }, access_token: 'legacy-access' });
+      if (path === '/auth/v1/logout') return new Response(null, { status: 204 });
+      if (path === '/rest/v1/rpc/cubauth_issue_session')
+        return Response.json({ user_id: 'legacy-user' });
+      if (path === '/rest/v1/rpc/cubauth_account')
+        return Response.json({
+          profile: {
+            id: profileId,
+            user_id: 'legacy-user',
+            name: 'OldPlayer',
+            skin_hash: invalidHash,
+            skin_model: 'default',
+          },
+          created_at: '2024-01-02T03:04:05Z',
+          name_history: [],
+        });
+      if (path === '/rest/v1/rpc/cubauth_invalidate') return Response.json(null);
+      if (path === `/storage/v1/object/public/skins/${invalidHash}`)
+        return new Response(invalidSkin, { headers: { 'Content-Type': 'image/png' } });
+      throw new Error('Unexpected external request: ' + path);
+    });
+    await register();
+    const verify = await post('/migration/verify', {
+      identifier: 'OldPlayer',
+      password: 'old-password',
+    });
+    expect(verify.status).toBe(200);
+    const { token } = (await verify.json()) as { token: string };
+    const pending = await oauth();
+    const exchange = await post('/discord/exchange', { ...pending, migrationToken: token });
+    expect(exchange.status).toBe(200);
+    expect(
+      await env.DB.prepare('SELECT skin_hash FROM profiles WHERE id = ?')
+        .bind(profileId)
+        .first<{ skin_hash: string | null }>(),
+    ).toEqual({ skin_hash: null });
+    expect(await env.SKINS.get(invalidHash)).toBeNull();
   });
   it('rejects invalid legacy credentials without creating a migration ticket', async () => {
     env.SUPABASE_URL = 'https://project.supabase.co';

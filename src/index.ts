@@ -337,6 +337,8 @@ app.get('/textures/:hash', async c => {
   const object = await c.env.SKINS.get(hash);
   if (!object) return c.body(null, 404);
   c.header('Content-Type', 'image/png');
+  c.header('X-Content-Type-Options', 'nosniff');
+  c.header('Content-Security-Policy', "default-src 'none'; sandbox");
   c.header('Cache-Control', 'public, max-age=31536000, immutable');
   c.header('Access-Control-Allow-Origin', '*');
   c.header('ETag', object.httpEtag);

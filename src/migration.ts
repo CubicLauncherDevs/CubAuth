@@ -3,6 +3,7 @@ import { rateLimit } from './auth';
 import { newToken, sha256 } from './crypto';
 import { Database } from './database';
 import { ApiError } from './errors';
+import { MAX_SKIN_BYTES, sanitizeSkin } from './skins';
 import type { Env } from './types';
 import { jsonBody, text } from './validation';
 
@@ -124,7 +125,11 @@ function snapshot(account: LegacyAccount): { profile: LegacyProfile; history: Le
   return { profile, history };
 }
 
-async function copySkin(env: Env, hash: string): Promise<string | null> {
+async function copySkin(
+  env: Env,
+  hash: string,
+  model: 'default' | 'slim',
+): Promise<string | null> {
   let response: Response;
   try {
     response = await fetch(`${origin(env)}/storage/v1/object/public/skins/${hash}`, {
@@ -143,21 +148,29 @@ async function copySkin(env: Env, hash: string): Promise<string | null> {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.length;
-      if (size > 128 * 1024) throw unavailable();
+      if (size > MAX_SKIN_BYTES) throw unavailable();
       chunks.push(value);
     }
   } finally {
     await reader.cancel().catch(() => {});
   }
-  const png = new Uint8Array(size);
+  const legacy = new Uint8Array(size);
   let offset = 0;
-  for (const chunk of chunks) { png.set(chunk, offset); offset += chunk.length; }
-  if (!png.length || png.length > 128 * 1024 || await sha256(png) !== hash)
+  for (const chunk of chunks) { legacy.set(chunk, offset); offset += chunk.length; }
+  if (!legacy.length || legacy.length > MAX_SKIN_BYTES || await sha256(legacy) !== hash)
     throw unavailable();
-  await env.SKINS.put(hash, png, {
+  // Legacy objects were uploaded without re-encoding; sanitize before storing them.
+  let png: Uint8Array;
+  try {
+    png = await sanitizeSkin(legacy, model);
+  } catch {
+    return null;
+  }
+  const sanitizedHash = await sha256(png);
+  await env.SKINS.put(sanitizedHash, png, {
     httpMetadata: { contentType: 'image/png', cacheControl: 'public, max-age=31536000, immutable' },
   });
-  return hash;
+  return sanitizedHash;
 }
 
 async function verifyLegacy(
@@ -227,7 +240,8 @@ async function verifyLegacy(
     if (!issued) throw new ApiError(403, 'AccountBanned', 'This account is suspended.');
     const account = await rpc<LegacyAccount>(env, 'cubauth_account', { p_hash: temporaryHash });
     const { profile, history } = snapshot(account);
-    if (profile.skinHash) profile.skinHash = await copySkin(env, profile.skinHash);
+    if (profile.skinHash)
+      profile.skinHash = await copySkin(env, profile.skinHash, profile.skinModel);
     const token = newToken();
     await db
       .statement(
