@@ -2,6 +2,7 @@ import { Hono, type Context } from 'hono';
 import { rateLimit, WEB_SESSION_TTL } from './auth';
 import { setSessionCookie } from './cookies';
 import { newToken, sha256 } from './crypto';
+import { accountBanned } from './errors';
 import { Database } from './database';
 import { discordAuthorizationUrl, discordIdentity } from './discord';
 import { ApiError, badRequest } from './errors';
@@ -26,7 +27,11 @@ export async function webSession(env: Env, discordId: string) {
     WEB_SESSION_TTL,
     'web',
   );
-  if (!session) throw new ApiError(403, 'AccountBanned', 'Account unavailable.');
+  if (!session) {
+    const account = await new Database(env).accountStatus(discordId);
+    if (account?.disabled) throw accountBanned(account.ban_reason, account.banned_at);
+    throw new ApiError(403, 'AccountBanned', 'Account unavailable.');
+  }
   return sessionResponse(session, accessToken, false);
 }
 
@@ -50,14 +55,14 @@ oauthRoutes.post('/start', async (c) => {
 oauthRoutes.get('/callback', async (c) => {
   const destination = `${c.env.ACCOUNT_URL?.replace(/\/$/, '')}/login`;
   try {
-    const state = secret(c.req.query('state'), 'state'),
-      db = new Database(c.env);
+    const state = secret(c.req.query('state'), 'state');
     const pending = await consumeState(c.env, state);
     if (!pending) throw new ApiError(403, 'DiscordStateExpired', 'Start Discord login again.');
     if (c.req.query('error'))
       throw new ApiError(403, 'DiscordLoginCancelled', 'Discord login was cancelled.');
     const user = await discordIdentity(c.env, text(c.req.query('code'), 'code', 2048));
-    await db.profileForDiscord(user.id); // Enforce disabled accounts before creating a ticket.
+    // Account status is checked during the exchange, where the initiating tab
+    // proves it owns the verifier. A ban reason is only returned there.
     const ticket = await createLoginTicket(c.env, user.id, pending.challenge, user.email);
     return c.redirect(`${destination}#code=${ticket}`, 302);
   } catch (error) {
@@ -77,6 +82,8 @@ oauthRoutes.post('/exchange', async (c) => {
     secret(body.verifier, 'verifier'),
   );
   if (!ticket) throw new ApiError(403, 'DiscordStateExpired', 'Start Discord login again.');
+  const account = await db.accountStatus(ticket.discord_id);
+  if (account?.disabled) throw accountBanned(account.ban_reason, account.banned_at);
   if (body.migrationToken !== undefined) {
     await linkLegacy(
       db,

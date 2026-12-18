@@ -1,5 +1,11 @@
-import { ApiError, badRequest } from './errors';
+import { ApiError, accountBanned, badRequest } from './errors';
 import type { Env, Profile, Session } from './types';
+
+export interface AccountStatus {
+  disabled: number;
+  ban_reason: string | null;
+  banned_at: number | null;
+}
 
 const profileColumns = 'p.id, a.id AS user_id, p.name, p.skin_hash, p.skin_model, p.cape_hash';
 type SessionRow = Profile & { discord_id: string; client_token: string; kind: Session['kind'] };
@@ -42,12 +48,16 @@ export class Database {
     );
   }
 
-  async profileForDiscord(discordId: string): Promise<Profile | null> {
-    const account = await this.statement(
-      'SELECT disabled FROM accounts WHERE discord_id = ?',
+  async accountStatus(discordId: string): Promise<AccountStatus | null> {
+    return this.statement(
+      'SELECT disabled, ban_reason, banned_at FROM accounts WHERE discord_id = ?',
       discordId,
-    ).first<{ disabled: number }>();
-    if (account?.disabled) throw new ApiError(403, 'AccountBanned', 'This account is disabled.');
+    ).first<AccountStatus>();
+  }
+
+  async profileForDiscord(discordId: string): Promise<Profile | null> {
+    const account = await this.accountStatus(discordId);
+    if (account?.disabled) throw accountBanned(account.ban_reason, account.banned_at);
     return this.statement(
       `SELECT ${profileColumns} FROM profiles p JOIN accounts a ON a.discord_id = p.discord_id WHERE p.discord_id = ? AND a.disabled = 0`,
       discordId,
@@ -82,7 +92,7 @@ export class Database {
       throw error;
     }
     const profile = await this.profileForDiscord(discordId);
-    if (!profile) throw new ApiError(403, 'AccountBanned', 'This account is disabled.');
+    if (!profile) throw accountBanned();
     return profile;
   }
 
@@ -115,8 +125,8 @@ export class Database {
   ): Promise<Session | null> {
     await this.db.batch([
       this.statement(
-        `INSERT INTO sessions(token_hash, discord_id, profile_id, client_token, expires_at, kind)
-      SELECT ?, p.discord_id, p.id, ?, unixepoch() + ?, ? FROM profiles p JOIN accounts a ON a.discord_id = p.discord_id
+        `INSERT INTO sessions(id, token_hash, discord_id, profile_id, client_token, expires_at, kind)
+      SELECT lower(hex(randomblob(16))), ?, p.discord_id, p.id, ?, unixepoch() + ?, ? FROM profiles p JOIN accounts a ON a.discord_id = p.discord_id
       WHERE p.discord_id = ? AND a.disabled = 0`,
         hash,
         client,
@@ -138,8 +148,8 @@ export class Database {
   ): Promise<Session | null> {
     await this.db.batch([
       this.statement(
-        `INSERT INTO sessions(token_hash, discord_id, profile_id, client_token, expires_at, kind)
-        SELECT ?, s.discord_id, s.profile_id, s.client_token, unixepoch() + ?, s.kind FROM sessions s
+        `INSERT INTO sessions(id, token_hash, discord_id, profile_id, client_token, kind, expires_at, created_at)
+        SELECT lower(hex(randomblob(16))), ?, s.discord_id, s.profile_id, s.client_token, s.kind, unixepoch() + ?, unixepoch() FROM sessions s
         JOIN accounts a ON a.discord_id = s.discord_id WHERE s.token_hash = ? AND s.kind = ?
         AND s.expires_at > unixepoch() AND a.disabled = 0 AND (? IS NULL OR s.client_token = ?)`,
         nextHash,

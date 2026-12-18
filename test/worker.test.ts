@@ -373,6 +373,109 @@ describe('Discord, D1, R2 and Yggdrasil HTTP flow', () => {
     );
     expect(invalid.headers.get('Location')).not.toContain('#code=');
   });
+  it('reveals a ban reason only after proving the Discord login and revokes every token', async () => {
+    const web = await register();
+    const issued = await post('/account/launcher-token', {}, web.accessToken);
+    const { token: usedToken } = (await issued.json()) as { token: string };
+    const login = await post('/authserver/authenticate', {
+      username: 'PlayerOne',
+      password: usedToken,
+      clientToken: 'client',
+    });
+    const launcher = (await login.json()) as {
+      accessToken: string;
+      selectedProfile: { id: string };
+    };
+    const pending = await post('/account/launcher-token', {}, web.accessToken);
+    const { token: pendingToken } = (await pending.json()) as { token: string };
+    expect(
+      (
+        await post('/sessionserver/session/minecraft/join', {
+          accessToken: launcher.accessToken,
+          selectedProfile: launcher.selectedProfile.id,
+          serverId: 'server',
+        })
+      ).status,
+    ).toBe(204);
+    await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE accounts SET disabled = 1, ban_reason = ?, banned_at = unixepoch(), banned_by = '1224181541127717034' WHERE discord_id = '333'",
+      ).bind('Incumplimiento de las normas'),
+      env.DB.prepare(
+        "DELETE FROM joins WHERE profile_id IN (SELECT id FROM profiles WHERE discord_id = '333')",
+      ),
+      env.DB.prepare("DELETE FROM sessions WHERE discord_id = '333'"),
+      env.DB.prepare("DELETE FROM launcher_tokens WHERE discord_id = '333'"),
+      env.DB.prepare("DELETE FROM login_tickets WHERE discord_id = '333'"),
+      env.DB.prepare("DELETE FROM registrations WHERE discord_id = '333'"),
+    ]);
+
+    // The callback does not reveal the state; only the exchange in the initiating tab does.
+    const pendingOauth = await oauth();
+    const blocked = await post('/discord/exchange', pendingOauth);
+    expect(blocked.status).toBe(403);
+    const body = (await blocked.json()) as {
+      error: string;
+      details: { banReason: string; bannedAt: string };
+    };
+    expect(body.error).toBe('AccountBanned');
+    expect(body.details.banReason).toBe('Incumplimiento de las normas');
+    expect(Date.parse(body.details.bannedAt)).toBeGreaterThan(Date.now() - 60_000);
+    expect(blocked.headers.get('set-cookie')).toBeNull();
+
+    expect((await post('/account/session/validate', web)).status).toBe(401);
+    expect((await post('/authserver/validate', { accessToken: launcher.accessToken })).status).toBe(403);
+    expect(
+      (
+        await app.request(
+          'https://auth.example.com/sessionserver/session/minecraft/hasJoined?username=PlayerOne&serverId=server',
+          {},
+          env,
+        )
+      ).status,
+    ).toBe(204);
+    expect(
+      (await post('/authserver/authenticate', { username: 'PlayerOne', password: pendingToken })).status,
+    ).toBe(403);
+
+    // Unbanning must not resurrect credentials revoked by the ban.
+    await env.DB.prepare(
+      "UPDATE accounts SET disabled = 0, ban_reason = NULL, banned_at = NULL, banned_by = NULL WHERE discord_id = '333'",
+    ).run();
+    expect((await post('/account/session/validate', web)).status).toBe(401);
+    expect((await post('/authserver/validate', { accessToken: launcher.accessToken })).status).toBe(403);
+    expect(
+      (await post('/authserver/authenticate', { username: 'PlayerOne', password: pendingToken })).status,
+    ).toBe(403);
+    expect((await post('/discord/exchange', await oauth())).status).toBe(200);
+  });
+
+  it('tags new sessions and launcher tokens with opaque ids', async () => {
+    const web = await register();
+    const sessions = await env.DB.prepare('SELECT id, kind FROM sessions').all<{
+      id: string;
+      kind: string;
+    }>();
+    expect(sessions.results).toHaveLength(1);
+    expect(sessions.results[0]!.id).toMatch(/^[a-f0-9]{32}$/);
+    const { token } = (await (await post('/account/launcher-token', {}, web.accessToken)).json()) as {
+      token: string;
+    };
+    const tokenRow = await env.DB.prepare(
+      'SELECT id, created_at, issued_by FROM launcher_tokens',
+    ).first<{ id: string; created_at: number; issued_by: string | null }>();
+    expect(token).toMatch(/^[a-f0-9]{64}$/);
+    expect(tokenRow!.id).toMatch(/^[a-f0-9]{32}$/);
+    expect(tokenRow!.created_at).toBeGreaterThan(0);
+    expect(tokenRow!.issued_by).toBeNull();
+    await post('/authserver/authenticate', { username: 'PlayerOne', password: token });
+    const launcherSessions = await env.DB.prepare(
+      "SELECT id FROM sessions WHERE kind = 'launcher'",
+    ).all<{ id: string }>();
+    expect(launcherSessions.results).toHaveLength(1);
+    expect(launcherSessions.results[0]!.id).toMatch(/^[a-f0-9]{32}$/);
+    expect(launcherSessions.results[0]!.id).not.toBe(sessions.results[0]!.id);
+  });
   it('rejects failed Discord authorization and leaves email login disabled', async () => {
     vi.mocked(fetch).mockResolvedValue(new Response(null, { status: 403 }));
     const verifier = newToken();
