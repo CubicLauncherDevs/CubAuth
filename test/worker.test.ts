@@ -130,13 +130,19 @@ describe('real Workers crypto and PNG processing', () => {
     await expect(sanitizeSkin(skin(32), 'slim')).rejects.toThrow('Invalid skin');
   });
 
-  it('accepts only 64×32 capes and strips their metadata', async () => {
+  it('accepts 64×32 capes and their multiples, and strips their metadata', async () => {
     const clean = await sanitizeCape(skin(32));
     const decoded = decode(clean, { checkCrc: true });
     expect(decoded.width).toBe(64);
     expect(decoded.height).toBe(32);
     expect(decoded.text).toEqual({});
+    for (const width of [128, 192, 1024]) {
+      const hd = decode(await sanitizeCape(encode({ width, height: width / 2, data: new Uint8Array(width * (width / 2) * 4).fill(255) })));
+      expect([hd.width, hd.height]).toEqual([width, width / 2]);
+    }
     await expect(sanitizeCape(skin(64))).rejects.toThrow('Invalid cape');
+    await expect(sanitizeCape(encode({ width: 96, height: 48, data: new Uint8Array(96 * 48 * 4) }))).rejects.toThrow('Invalid cape');
+    await expect(sanitizeCape(encode({ width: 2048, height: 1024, data: new Uint8Array(2048 * 1024 * 4) }))).rejects.toThrow('Invalid cape');
   });
 
   it('rejects oversized dimensions, truncation, bad CRC and interlaced PNG', async () => {

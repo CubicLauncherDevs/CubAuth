@@ -265,7 +265,7 @@ app.post('/api/user/profile/:uuid/capes', async c => {
   try { form = await new Response(body, { headers: { 'Content-Type': contentType } }).formData(); }
   catch { throw badRequest('Invalid multipart body.'); }
   const file = form.get('file');
-  if (!file || typeof file === 'string' || file.size > MAX_CAPE_BYTES) throw badRequest('Supply a PNG file up to 128 KiB.');
+  if (!file || typeof file === 'string' || file.size > MAX_CAPE_BYTES) throw badRequest('Supply a PNG file up to 1 MiB.');
   const png = await sanitizeCape(new Uint8Array(await file.arrayBuffer()));
   const capeHash = await sha256(png);
   const existing = await db.statement(
