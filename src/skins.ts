@@ -2,18 +2,21 @@ import { decode, encode, hasPngSignature } from 'fast-png';
 import { badRequest } from './errors';
 
 export const MAX_SKIN_BYTES = 128 * 1024;
-export const MAX_CAPE_BYTES = MAX_SKIN_BYTES;
+/** HD capes carry more detail than a skin, so they get a larger byte budget. */
+export const MAX_CAPE_BYTES = 1024 * 1024;
+/** Capes may be any whole multiple of 64×32 up to 1024×512; vanilla draws them without mods. */
+const MAX_CAPE_SCALE = 16;
 
 interface TextureRules {
-  width: number;
-  heights: readonly number[];
+  fits(width: number, height: number): boolean;
+  maxBytes: number;
   error: string;
 }
 
 /** Bound decompression before invoking a synchronous PNG decoder; discard all metadata. */
 async function sanitizeTexture(input: Uint8Array, rules: TextureRules): Promise<Uint8Array> {
   try {
-    if (input.length > MAX_SKIN_BYTES || input.length < 45 || !hasPngSignature(input)) throw new Error();
+    if (input.length > rules.maxBytes || input.length < 45 || !hasPngSignature(input)) throw new Error();
     const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
     const kept: Uint8Array[] = [input.slice(0, 8)];
     const idat: Uint8Array[] = [];
@@ -33,7 +36,7 @@ async function sanitizeTexture(input: Uint8Array, rules: TextureRules): Promise<
         depth = input[offset + 16]!;
         const color = input[offset + 17]!;
         channels = ({ 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 } as Record<number, number>)[color] ?? 0;
-        if (width !== rules.width || !rules.heights.includes(height)) throw new Error();
+        if (!rules.fits(width, height)) throw new Error();
         if (!channels || ![1, 2, 4, 8].includes(depth) || (color !== 0 && color !== 3 && depth !== 8)) throw new Error();
         if (input[offset + 18] !== 0 || input[offset + 19] !== 0 || input[offset + 20] !== 0) throw new Error();
       } else if (type === 'IDAT') {
@@ -106,16 +109,16 @@ async function sanitizeTexture(input: Uint8Array, rules: TextureRules): Promise<
 
 export function sanitizeSkin(input: Uint8Array, model: 'default' | 'slim'): Promise<Uint8Array> {
   return sanitizeTexture(input, {
-    width: 64,
-    heights: model === 'slim' ? [64] : [32, 64],
+    fits: (width, height) => width === 64 && (model === 'slim' ? [64] : [32, 64]).includes(height),
+    maxBytes: MAX_SKIN_BYTES,
     error: 'Invalid skin. Use a non-interlaced 8-bit (or indexed) PNG, 64×64 or 64×32, up to 128 KiB. Slim requires 64×64.',
   });
 }
 
 export function sanitizeCape(input: Uint8Array): Promise<Uint8Array> {
   return sanitizeTexture(input, {
-    width: 64,
-    heights: [32],
-    error: 'Invalid cape. Use a non-interlaced 8-bit (or indexed) 64×32 PNG up to 128 KiB.',
+    fits: (width, height) => width % 64 === 0 && width >= 64 && width <= 64 * MAX_CAPE_SCALE && height * 2 === width,
+    maxBytes: MAX_CAPE_BYTES,
+    error: 'Invalid cape. Use a non-interlaced 8-bit (or indexed) PNG of 64×32 or a multiple of it up to 1024×512, up to 1 MiB.',
   });
 }
